@@ -92,25 +92,78 @@ class InstagramNoDuplicateTests(unittest.TestCase):
 
 
 class FacebookFinishTests(unittest.TestCase):
-    def test_lost_finish_reply_with_video_present_is_success(self) -> None:
+    def test_lost_finish_reply_while_publishing_is_success(self) -> None:
         with (
             mock.patch.object(
                 facebook.requests, "post", side_effect=requests.Timeout()
             ) as post,
-            mock.patch.object(facebook, "_video_exists", return_value=True),
+            mock.patch.object(
+                facebook, "_status",
+                return_value={"publishing_phase": {"status": "in_progress"}},
+            ),
             mock.patch.object(facebook.time, "sleep"),
         ):
-            facebook._finish("ep", "S1", "V1", "cap", "tok")
+            facebook._finish("ep", "V1", "cap", "tok")
         self.assertEqual(post.call_count, 1)
 
     def test_finish_failing_for_real_raises(self) -> None:
         with (
             mock.patch.object(facebook.requests, "post", side_effect=requests.Timeout()),
-            mock.patch.object(facebook, "_video_exists", return_value=False),
+            mock.patch.object(
+                facebook, "_status",
+                return_value={"publishing_phase": {"status": "not_started"}},
+            ),
             mock.patch.object(facebook.time, "sleep"),
-            self.assertRaisesRegex(RuntimeError, "finish phase failed"),
+            self.assertRaisesRegex(RuntimeError, "finish failed"),
         ):
-            facebook._finish("ep", "S1", "V1", "cap", "tok")
+            facebook._finish("ep", "V1", "cap", "tok")
+
+
+class FacebookReelTests(unittest.TestCase):
+    def _post(self, statuses: list[dict]) -> tuple[dict, mock.Mock]:
+        calls = mock.Mock(side_effect=[
+            _resp(200, {"video_id": "R1"}),   # start
+            _resp(200, {"success": True}),    # rupload
+            _resp(200, {"success": True}),    # finish
+        ])
+        cfg = SimpleNamespace(
+            fb_page_id="P1", fb_page_access_token="tok", graph_api_version="v19.0"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "v.mp4"
+            video.write_bytes(b"x" * 10)
+            with (
+                mock.patch.object(facebook, "config", cfg),
+                mock.patch.object(meta_graph, "config", cfg),
+                mock.patch.object(facebook.requests, "post", calls),
+                mock.patch.object(facebook, "_status", side_effect=statuses),
+                mock.patch.object(facebook.time, "sleep"),
+            ):
+                return facebook.post(video, "cap"), calls
+
+    def test_publishes_through_video_reels_and_waits_for_ready(self) -> None:
+        out, calls = self._post([
+            {"uploading_phase": {"status": "complete"}},
+            {"publishing_phase": {"status": "in_progress"}, "video_status": "processing"},
+            {"publishing_phase": {"status": "complete"}, "video_status": "ready"},
+        ])
+        self.assertEqual(out, {"id": "R1", "url": "https://www.facebook.com/reel/R1"})
+        start_url = calls.call_args_list[0].args[0]
+        self.assertTrue(start_url.endswith("/P1/video_reels"))
+        upload = calls.call_args_list[1]
+        self.assertIn("rupload.facebook.com/video-upload/v19.0/R1", upload.args[0])
+        self.assertEqual(upload.kwargs["headers"]["file_size"], "10")
+        finish = calls.call_args_list[2].kwargs["data"]
+        self.assertEqual(finish["video_state"], "PUBLISHED")
+        self.assertEqual(finish["description"], "cap")
+
+    def test_reel_that_errors_is_a_failure_not_ok(self) -> None:
+        # The /videos bug: an id came back but the video never published.
+        with self.assertRaisesRegex(RuntimeError, "error at publishing_phase"):
+            self._post([
+                {"uploading_phase": {"status": "complete"}},
+                {"publishing_phase": {"status": "not_started"}, "video_status": "error"},
+            ])
 
 
 class YouTubeResumeTests(unittest.TestCase):

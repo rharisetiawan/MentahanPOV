@@ -56,7 +56,7 @@ GRACE_H = 24
 MAX_ATTEMPTS = 3
 
 _YT_ID = re.compile(r"(?:shorts/|[?&]v=|youtu\.be/)([\w-]{11})")
-_FB_ID = re.compile(r"/videos/(\d+)")
+_FB_ID = re.compile(r"/(?:videos|reel)/(\d+)")
 
 
 class Unavailable(Exception):

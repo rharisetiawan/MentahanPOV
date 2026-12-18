@@ -41,6 +41,12 @@ class ResolvePostIdTests(unittest.TestCase):
             ),
             "456789",
         )
+        self.assertEqual(
+            insights.resolve_post_id(
+                "facebook", {"url": "https://www.facebook.com/reel/987654"}
+            ),
+            "987654",
+        )
 
     def test_instagram_permalink_cannot_be_resolved(self) -> None:
         self.assertIsNone(
