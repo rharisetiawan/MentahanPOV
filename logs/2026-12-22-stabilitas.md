@@ -36,11 +36,15 @@ di checkout utama).
 (tanpa jaringan, terpisah dari produksi). Belum diuji dengan posting sungguhan.
 
 ## Next steps
-- Push + deploy (belum dilakukan). Dependensi tidak berubah, jadi cukup layer
-  tipis di atas image sekarang. Tag dulu `rollback-381d964` (tidak ada image
-  rollback lain). Pakai `up -d` supaya rotasi log aktif.
-- [User] Setelah deploy: buat token Threads baru, jalankan
-  `python3 scripts/set_threads_token.py` di box, lalu Retry 3 video.
+- [User] Tap Retry Threads pada `df2ca4b14726`, `4d2dec63ddda`,
+  `4b0d496ac2a5`. Token baru sudah valid (60 hari), tapi per 17:40 WIB log bot
+  tidak mencatat satu pun retry dan statusnya masih error lama.
 - [User] Rotate token bot Telegram.
 - Belum dikerjakan: proxy kecil untuk Gemini, `GRAPH_API_VERSION` v19.0, pin
   dependensi, video tertahan selamanya kalau satu platform gagal.
+
+## Deploy (disetujui [User])
+Push `2494383` ke `devin/1777731695-init-mentahanpov`, box di-pull ke commit yang
+sama, image layer tipis di atas image lama, `up -d --no-build`. Rollback: image
+`mentahanpov-app:rollback-381d964`; salinan riwayat
+`state/posts.json.pre-2494383`.
