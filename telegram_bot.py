@@ -83,6 +83,8 @@ log = logging.getLogger("mentahanpov.bot")
 
 REPO_ROOT = Path(__file__).parent
 INCOMING_DIR = REPO_ROOT / "incoming"
+# Where the Local Bot API Server's volume is mounted (docker-compose.yml).
+BOT_API_DATA_DIR = Path("/var/lib/telegram-bot-api")
 RUN_LOG_DIR = REPO_ROOT / "state" / "run_logs"
 # The HG680P is a weak ARM board: watermark rendering, the HD master
 # upload, and five sequential platform posts have measured close to 15
@@ -537,6 +539,9 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             status.set_stop_key(pipeline_state.video_key(local_path))
             status.set(f"Simpan {filename}...")
             await tg_file.download_to_drive(str(local_path), read_timeout=900)
+            await asyncio.to_thread(
+                _discard_bot_api_copy, tg_file.file_path, local_path
+            )
 
             await _warn_if_metadata_stripped(
                 local_path, sent_as_document, update.message
@@ -564,6 +569,29 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await status.finish("🔍 Siap direview — cek pesan di bawah 👇")
 
     await _send_confirmation(update.message, local_path)
+
+
+def _discard_bot_api_copy(file_path: str | None, local_path: Path) -> None:
+    """Delete the Local Bot API Server's own copy of a video we now have.
+
+    That server saves every download in its volume and drops it only about a
+    day later, so each video briefly took twice its size on a small disk.
+    Never raises, and never logs the path: its folder name is the bot token.
+    """
+    try:
+        source = Path(os.path.normpath(file_path or ""))
+        if not source.is_relative_to(BOT_API_DATA_DIR) or not source.is_file():
+            return  # cloud Bot API (a URL), or not ours to delete
+        if not local_path.is_file() or source.stat().st_size != local_path.stat().st_size:
+            return
+        source.unlink()
+        log.info("[bot] removed the Bot API server's copy of %s", local_path.name)
+    except OSError as exc:
+        log.warning(
+            "[bot] couldn't remove the Bot API server's copy of %s: %s",
+            local_path.name,
+            exc.strerror or type(exc).__name__,
+        )
 
 
 async def _warn_if_metadata_stripped(
@@ -846,7 +874,7 @@ def _missing_video_text() -> str:
         f"kemungkinan dibersihkan otomatis karena lebih dari {days} hari gak "
         "dikonfirmasi"
         if days > 0
-        else "kemungkinan sudah dibatalkan atau dihapus"
+        else "kemungkinan sudah dibatalkan atau dibersihkan otomatis"
     )
     return (
         f"⚠️ File video-nya sudah gak ada di server — {why} "
@@ -1598,6 +1626,12 @@ async def handle_cleanup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             f"({cleanup.fmt_bytes(report.held_back_bytes)}) ditahan: ada platform "
             "yang gagal/belum jalan, filenya masih dibutuhkan buat retry."
         )
+        failed_days = getattr(config, "failed_retention_days", 0)
+        if failed_days > 0:
+            lines.append(
+                "    ↳ yang sudah tayang di minimal satu platform dihapus otomatis "
+                f"{failed_days} hari setelah proses terakhir (1 hari kalau disk sempit)."
+            )
     lines.append("\nMaster-nya aman di Google Drive; yang dihapus cuma salinan lokal.")
 
     buttons = []

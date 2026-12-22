@@ -65,7 +65,9 @@ def main() -> int:
 
     tag = "DELETE" if args.apply else "would delete"
     for item in report.items:
-        why = "" if item.reason == "finished" else f", {item.reason} (never posted)"
+        why = {"finished": "", "abandoned": ", abandoned (never posted)"}.get(
+            item.reason, f", {item.reason}"
+        )
         print(f"[{tag}] {item.path} ({item.size / 1024 / 1024:.1f} MB{why})")
     for err in report.errors:
         print(f"[ERROR] {err}")

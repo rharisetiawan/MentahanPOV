@@ -285,15 +285,17 @@ succeeded (so the master's Drive backup from `step_gdrive` is the only
 remaining copy, by design) and its `updated_at` is older than
 `CLEANUP_RETENTION_DAYS` (default 3). It never touches:
 
-- a video with any platform still `"error"` or not yet recorded (the
-  files are what a retry uses — the bot lists these as "unfinished");
+- a video with a platform not yet recorded, or that failed on *every*
+  platform (the files are what a retry uses — the bot lists these as
+  "unfinished"). One that failed on only *some* platforms is kept for
+  `FAILED_RETENTION_DAYS`, see below;
 - a video with a pending scheduled post;
 - a video without a `gdrive_url` (no Drive backup yet);
 - anything outside `incoming/` and the posting-copy dir — a video you
   ran by hand straight from your own footage folder is *your original*,
   and is never deleted whatever path the state recorded.
 
-Two more things are deleted that the finished-video rule alone would
+Three more things are deleted that the finished-video rule alone would
 have left growing forever:
 
 - **Videos nobody confirmed — opt-in, off by default.** The bot's first
@@ -308,8 +310,19 @@ have left growing forever:
   kirim ulang". Only entries that have a `gdrive_url`, no platform
   result at all, and no schedule qualify; anything that was tried and
   failed is *unfinished*, not abandoned, and is kept for retry.
+- **Partly failed videos.** Live on at least one platform, failed on
+  another, and not fixed by a retry within `FAILED_RETENTION_DAYS`
+  (default 7; 1 day under disk pressure; `0` = keep until retried). Added
+  2026-12-22: a dead Threads token had made every new video "unfinished",
+  and they filled `/www` to 90%. A retry after that needs the video sent
+  again.
 - **The trimmed story copy** (`<key>_story.mp4`), which state never
   recorded and so was never cleaned.
+
+The bot also deletes the Local Bot API Server's own copy of a video as
+soon as its download into `incoming/` is complete (same size). The server
+only drops that copy about a day later, so until then every video took
+twice its size.
 
 And one thing that is only *reported*: files in `incoming/` or the
 posting-copy dir that no state entry points at (an interrupted
@@ -532,7 +545,7 @@ is currently offline; with TikTok switched off (`TIKTOK_ENABLED=false`)
 nothing there needs deploying.
 
 New `.env` variables are all optional with safe defaults (see `.env.example`:
-`AUTO_CLEANUP`, `CLEANUP_HOUR`, `ABANDONED_RETENTION_DAYS`,
+`AUTO_CLEANUP`, `CLEANUP_HOUR`, `ABANDONED_RETENTION_DAYS`, `FAILED_RETENTION_DAYS`,
 `DISK_PRESSURE_FREE_GB`, `UPLOAD_MIN_FREE_MB`, `HEARTBEAT_*`,
 `GOOGLE_TOKEN_MAX_AGE_DAYS`, `YOUTUBE_API_KEY`, `CAPTION_TOP_HOOKS`,
 `SCHEDULE_SLOT_HOURS`). Behaviour that changes on its own once deployed:

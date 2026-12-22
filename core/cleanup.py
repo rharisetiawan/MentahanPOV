@@ -19,7 +19,12 @@ Safe by construction — a state entry's files are only touched when:
   - it is *abandoned*: it was dry-run (master uploaded to Drive, caption
     made) but never posted anywhere and never scheduled, and nobody tapped
     ✅ Post or ❌ Batal for ABANDONED_RETENTION_DAYS. That is exactly what
-    ❌ Batal would have done to the local file, just done on their behalf.
+    ❌ Batal would have done to the local file, just done on their behalf; OR
+  - it is *partly failed*: every selected platform has a result, at least one
+    is "ok", and the failed one(s) weren't fixed by a retry within
+    FAILED_RETENTION_DAYS. Without this limit one broken platform (a dead
+    token, say) keeps every new video on disk forever. A video that failed
+    *everywhere* is still kept: nothing was published yet.
   - and the file lives under incoming/ or the posting-copy dir. A video
     someone ran by hand straight from some other folder is *their* original,
     not a staging copy, and is never deleted — whatever path the state
@@ -74,6 +79,8 @@ PRESSURE_MIN_AGE = timedelta(minutes=30)
 # Under pressure, an unconfirmed video is only given this long before it's
 # treated as abandoned (the normal window is ABANDONED_RETENTION_DAYS).
 PRESSURE_ABANDONED_AGE = timedelta(days=1)
+# Same idea for a partly failed video's retry window (FAILED_RETENTION_DAYS).
+PRESSURE_FAILED_AGE = timedelta(days=1)
 # Don't report a file as an orphan until it's been sitting this long — an
 # in-progress download has no state entry yet (it's only written afterwards).
 ORPHAN_MIN_AGE = timedelta(days=1)
@@ -84,7 +91,7 @@ class Item:
     key: str
     path: Path
     size: int
-    reason: str = "finished"  # or "abandoned"
+    reason: str = "finished"  # or "abandoned" / "partly failed"
 
 
 @dataclass
@@ -201,6 +208,21 @@ def is_fully_done(entry: dict, ignore_platforms: tuple[str, ...] = ()) -> bool:
         if not waiting_on <= set(platforms):
             return False  # chosen, but no result recorded yet — still running
     return True
+
+
+def is_partly_failed(entry: dict, ignore_platforms: tuple[str, ...] = ()) -> bool:
+    """Published on at least one platform, failed on at least one other, and
+    nothing still running. Age is checked separately by the caller."""
+    if not entry.get("gdrive_url"):
+        return False
+    platforms = entry.get("platforms") or {}
+    statuses = {
+        r.get("status") for n, r in platforms.items() if n not in ignore_platforms
+    }
+    if statuses != {"ok", "error"}:
+        return False
+    waiting_on = set(entry.get("selected_platforms") or ()) - set(ignore_platforms)
+    return waiting_on <= set(platforms)
 
 
 def is_abandoned_candidate(entry: dict) -> bool:
@@ -326,13 +348,15 @@ def assess(
     )
     state_path = state_file if state_file is not None else config.state_file
 
-    abandoned_cutoff: datetime | None = None
-    abandoned_days = getattr(config, "abandoned_retention_days", 0)
-    if abandoned_days > 0:
-        window = timedelta(days=abandoned_days)
-        if pressure:
-            window = min(window, PRESSURE_ABANDONED_AGE)
-        abandoned_cutoff = now - window
+    def cutoff(setting: str, pressure_age: timedelta) -> datetime | None:
+        """None = this rule is switched off (0 days)."""
+        window = timedelta(days=getattr(config, setting, 0))
+        if window <= timedelta(0):
+            return None
+        return now - (min(window, pressure_age) if pressure else window)
+
+    abandoned_cutoff = cutoff("abandoned_retention_days", PRESSURE_ABANDONED_AGE)
+    failed_cutoff = cutoff("failed_retention_days", PRESSURE_FAILED_AGE)
 
     report = Report(pressure=pressure)
     seen: set[str] = set()
@@ -362,6 +386,13 @@ def assess(
             and updated < abandoned_cutoff
         ):
             reason = "abandoned"
+        elif (
+            failed_cutoff is not None
+            and is_partly_failed(entry, ignore)
+            and updated is not None
+            and updated < failed_cutoff
+        ):
+            reason = "partly failed"
         else:
             report.held_back_videos += 1
             report.held_back_bytes += sum(s for _, s in sizes)

@@ -320,6 +320,86 @@ class AbandonedAndOrphanTests(CleanupPlanTests):
         self.assertTrue(fresh.exists())
 
 
+class PartlyFailedTests(CleanupPlanTests):
+    """A platform that keeps failing must not pin a video forever: on
+    2026-12-22 a dead Threads token had filled the box's disk that way.
+    Reuses the fixture, so every base rule is re-run with the window on."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.cfg.failed_retention_days = 7
+
+    def test_any_failed_platform_holds_everything_back(self) -> None:
+        # Deliberately superseded: held only while the retry window is open.
+        self._add(
+            "partial", age=timedelta(days=6), platforms={"youtube": "ok", "threads": "error"}
+        )
+        report = self._plan()
+        self.assertEqual(report.items, [])
+        self.assertEqual(report.held_back_videos, 1)
+
+    def test_partly_failed_is_deleted_after_the_window(self) -> None:
+        video, copy = self._add(
+            "partial",
+            age=timedelta(days=8),
+            platforms={"youtube": "ok", "threads": "error"},
+            selected=["youtube", "threads"],
+        )
+        report = self._plan()
+        self.assertEqual({i.path for i in report.items}, {video, copy})
+        self.assertEqual({i.reason for i in report.items}, {"partly failed"})
+
+    def test_failed_everywhere_is_never_deleted(self) -> None:
+        self._add(
+            "allbad", age=timedelta(days=90), platforms={"youtube": "error", "threads": "error"}
+        )
+        self.assertEqual(self._plan().items, [])
+        self.assertEqual(self._plan(pressure=True).items, [])
+
+    def test_ignored_platform_success_does_not_count_as_posted(self) -> None:
+        self._add("tt", age=timedelta(days=90), platforms={"tiktok": "ok", "youtube": "error"})
+        self.assertEqual(self._plan(ignore_platforms=("tiktok",)).items, [])
+
+    def test_partly_failed_needs_the_drive_backup(self) -> None:
+        self._add(
+            "nodrive",
+            age=timedelta(days=90),
+            platforms={"youtube": "ok", "threads": "error"},
+            gdrive=False,
+        )
+        self.assertEqual(self._plan().items, [])
+
+    def test_partly_failed_with_a_missing_result_is_kept(self) -> None:
+        self._add(
+            "inflight2",
+            age=timedelta(days=90),
+            platforms={"youtube": "ok", "threads": "error"},
+            selected=["youtube", "threads", "facebook"],
+        )
+        self.assertEqual(self._plan().items, [])
+
+    def test_partly_failed_but_scheduled_is_kept(self) -> None:
+        self._add(
+            "sched2",
+            age=timedelta(days=90),
+            platforms={"youtube": "ok", "threads": "error"},
+            scheduled=True,
+        )
+        self.assertEqual(self._plan().items, [])
+
+    def test_pressure_shortens_the_retry_window_to_a_day(self) -> None:
+        self._add("d2", age=timedelta(days=2), platforms={"youtube": "ok", "threads": "error"})
+        self._add("h5", age=timedelta(hours=5), platforms={"youtube": "ok", "threads": "error"})
+        self.assertEqual(self._plan().items, [])
+        self.assertEqual({i.key for i in self._plan(pressure=True).items}, {"d2"})
+
+    def test_retry_window_can_be_switched_off(self) -> None:
+        self.cfg.failed_retention_days = 0
+        self._add("old", age=timedelta(days=90), platforms={"youtube": "ok", "threads": "error"})
+        self.assertEqual(self._plan().items, [])
+        self.assertEqual(self._plan(pressure=True).items, [])
+
+
 class RunFromRepoRootTests(CleanupPlanTests):
     """The production case: the bot's cwd *is* the repo root (/app), so the
     relative posting_copy_path recorded in state.json resolves from the

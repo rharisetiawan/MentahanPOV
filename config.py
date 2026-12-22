@@ -279,6 +279,12 @@ class Config:
     abandoned_retention_days: int = field(
         default_factory=lambda: int(_env("ABANDONED_RETENTION_DAYS", "0"))
     )
+    # A video that reached at least one platform but failed on another keeps
+    # its files this many days for a retry, then is deleted locally like a
+    # finished one (1 day under disk pressure). 0 = keep until it's retried.
+    failed_retention_days: int = field(
+        default_factory=lambda: int(_env("FAILED_RETENTION_DAYS", "7"))
+    )
     disk_pressure_free_gb: float = field(
         default_factory=lambda: float(_env("DISK_PRESSURE_FREE_GB", "2"))
     )

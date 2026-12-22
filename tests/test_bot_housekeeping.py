@@ -155,7 +155,9 @@ class CleanupCommandTests(unittest.IsolatedAsyncioTestCase):
             orphan_bytes=9000,
         )
         cfg = SimpleNamespace(
-            telegram_allowed_user_ids=(1,), cleanup_retention_days=3
+            telegram_allowed_user_ids=(1,),
+            cleanup_retention_days=3,
+            failed_retention_days=7,
         )
         message = SimpleNamespace(reply_text=AsyncMock())
         update = SimpleNamespace(message=message, effective_user=SimpleNamespace(id=1))
@@ -170,6 +172,7 @@ class CleanupCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("2 file", text)
         self.assertIn("gak pernah dikonfirmasi", text)
         self.assertIn("belum selesai", text)
+        self.assertIn("dihapus otomatis 7 hari", text)
         self.assertIn("gak tercatat", text)
         data = [
             b.callback_data
