@@ -116,11 +116,14 @@ total, real caption/filename/folder returned.
 
 **Underlying, not-fully-fixed risk:** Google retires Gemini model names
 with essentially no notice, and `models.list()` can't be trusted to only
-list what's actually callable. `core/health.py`'s Gemini checks now make
+list what's actually callable. `core/health.py`'s Gemini checks make
 a real (cheap) `generate_content` call against both `GEMINI_MODEL` and
 `GEMINI_FALLBACK_MODEL` daily — see "Status monitoring" below — so a
 retirement surfaces as a same-day alert instead of a failed run days
 later.
+
+Don't swap that call for `client.models.get`: checked 2026-12-22, it still
+answers for the retired `gemini-2.5-flash-lite`, which 404s on generate.
 
 ### 2026-08-20 — Google OAuth (`invalid_grant: Token has been expired or revoked`)
 
@@ -253,7 +256,11 @@ sync with each other.
   password-protected (`DASHBOARD_USER`/`DASHBOARD_PASSWORD`). LAN-only by
   design — not port-forwarded to the internet, since a home-network
   threat model doesn't need that and it avoids having to reason about
-  brute-force protection on a Basic Auth page over plain HTTP.
+  brute-force protection on a Basic Auth page over plain HTTP. Unlike
+  `/status`, it reuses one check for `DASHBOARD_HEALTH_CACHE_MIN` (30)
+  minutes — the page auto-refreshes every 60 s and each check makes live
+  Gemini/Meta/Google calls. The page says how old the result is; its
+  "cek ulang sekarang" link forces a fresh check.
 
 None of the three ever display actual token/credential values — only
 ok/warning/error plus a short reason — so exposing the dashboard on the

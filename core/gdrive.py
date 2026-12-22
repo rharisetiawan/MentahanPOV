@@ -20,10 +20,10 @@ from typing import Any
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
-from tenacity import retry, stop_after_attempt, wait_exponential
 
 from config import config
 from core import google_auth
+from core.retrying import transient_retry
 
 log = logging.getLogger(__name__)
 
@@ -42,7 +42,7 @@ def _service() -> Any:
     return build("drive", "v3", credentials=_get_creds(), cache_discovery=False)
 
 
-@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=2, min=2, max=30))
+@transient_retry(attempts=3, min_wait=2)
 def resolve_category_folder_id(category_name: str) -> str:
     """Find the id of the subfolder named `category_name` under GDRIVE_FOLDER_ID."""
     if not config.gdrive_folder_id:
@@ -83,7 +83,7 @@ def direct_download_url(file_id: str) -> str:
     )
 
 
-@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=2, min=2, max=30))
+@transient_retry(attempts=3, min_wait=2)
 def resolve_or_create_folder(name: str, *, parent_id: str | None = None) -> str:
     """Return the id of folder `name`, creating it if absent.
 
@@ -127,7 +127,7 @@ def delete_file(file_id: str) -> None:
         log.warning("[gdrive] could not delete temp file %s: %s", file_id, exc)
 
 
-@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=2, min=2, max=30))
+@transient_retry(attempts=3, min_wait=2)
 def upload_video(
     video_path: Path,
     *,

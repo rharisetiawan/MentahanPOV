@@ -300,8 +300,15 @@ THREADS_API_VERSION=v1.0
 > The bot does this refresh itself (`core/threads_token.py`): once a day it
 > renews the token when fewer than 30 days are left and stores it in
 > `THREADS_TOKEN_FILE`, which then takes precedence over `.env`. It only
-> messages you if a renewal fails. A token that already expired can
-> not be renewed: get a new one (step 5) and delete that file.
+> messages you if a renewal fails.
+>
+> **Token mati** (Meta answers "code 190": expired, or the account's
+> password changed). It can't be renewed, only replaced:
+>
+> 1. Generate a new token (step 5 above).
+> 2. On the box: `cd /www/apps/mentahanpov && python3 scripts/set_threads_token.py`
+>    and paste it. The script checks the token before storing it; no restart.
+> 3. Tap 🔁 Retry Threads under the videos that failed.
 
 > **If you don't administer the Threads account yourself** (e.g. it
 > belongs to a client), the Tester flow above can't work — they'd have to

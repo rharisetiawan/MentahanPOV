@@ -15,7 +15,10 @@ give an actual days-remaining number.
 
 from __future__ import annotations
 
+import threading
 import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -139,6 +142,10 @@ def _debug_token(*, label: str, host: str, version: str, token: str) -> CheckRes
         # messages, and this detail string is displayed on the dashboard,
         # in /status, and broadcast to Telegram.
         http_status = getattr(exc.response, "status_code", None)
+        if exc.response is not None and threads_token._is_dead(exc.response):
+            return CheckResult(
+                label, "error", "Token dibatalkan/kedaluwarsa (kode 190) — harus dibuat ulang."
+            )
         detail = f"HTTP {http_status}" if http_status is not None else type(exc).__name__
         return CheckResult(label, "error", f"Couldn't reach Graph API ({detail}).")
     except Exception as exc:  # noqa: BLE001
@@ -191,6 +198,10 @@ def _check_one_gemini_model(model: str, label: str) -> CheckResult:
         from google.genai import types as genai_types
 
         client = genai.Client(api_key=config.gemini_api_key)
+        # A real generation on purpose. models.get() was tried and is no
+        # substitute: on 2026-12-22 it still answered for the retired
+        # gemini-2.5-flash-lite, which 404s on generate_content. The
+        # dashboard's cache (run_all_cached) is what keeps this cheap.
         client.models.generate_content(
             model=model,
             contents=["Reply with exactly one word: OK"],
@@ -293,5 +304,54 @@ ALL_CHECKS = [
 ]
 
 
+def _run_one(check: Callable[[], CheckResult]) -> CheckResult:
+    try:
+        return check()
+    except Exception as exc:  # noqa: BLE001 — one broken check must not hide the others
+        # Type only: an exception message may embed a request URL, token and all.
+        return CheckResult(check.__name__, "error", f"Check crashed: {type(exc).__name__}")
+
+
 def run_all() -> list[CheckResult]:
-    return [check() for check in ALL_CHECKS]
+    """Every check, concurrently, in ALL_CHECKS order.
+
+    Each one is an independent network round-trip (or a disk walk), so run
+    back to back /status took as long as all of them added up. Threads are
+    enough: the checks spend their time waiting on I/O, not computing.
+    """
+    with ThreadPoolExecutor(max_workers=len(ALL_CHECKS)) as pool:
+        return list(pool.map(_run_one, ALL_CHECKS))
+
+
+# dashboard.py's cache (see run_all_cached). Module-level because the
+# dashboard is one long-lived process; the lock also makes concurrent page
+# loads on an expired cache share one run instead of each starting their own.
+_cache_lock = threading.Lock()
+_cached_results: list[CheckResult] | None = None
+_cached_at: float | None = None
+_clock = time.monotonic  # patched in tests
+
+
+def run_all_cached(
+    max_age_s: float, *, force: bool = False
+) -> tuple[list[CheckResult], float]:
+    """run_all(), reusing a result younger than `max_age_s` seconds.
+
+    Returns the results and their age in seconds. For dashboard.py only:
+    its page reloads every 60 s, and a fresh run each time meant live calls
+    to Gemini, Meta and Google every minute for as long as a tab stayed
+    open. /status and the daily report call run_all() directly — when
+    someone asks, they get a live answer.
+    """
+    global _cached_results, _cached_at
+    with _cache_lock:
+        now = _clock()
+        if (
+            force
+            or _cached_results is None
+            or _cached_at is None
+            or now - _cached_at >= max_age_s
+        ):
+            _cached_results = run_all()
+            _cached_at = now = _clock()
+        return _cached_results, now - _cached_at

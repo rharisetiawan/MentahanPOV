@@ -15,16 +15,16 @@ from pathlib import Path
 from typing import Any
 
 import requests
-from tenacity import retry, stop_after_attempt, wait_exponential
 
 from config import config
-from distributors.meta_graph import graph_url, wait_container_finished
+from core.retrying import transient_retry
+from distributors.meta_graph import check, graph_url, wait_container_finished
 
 log = logging.getLogger(__name__)
 PLATFORM = "instagram_story"
 
 
-@retry(stop=stop_after_attempt(2), wait=wait_exponential(multiplier=2, min=4, max=30))
+@transient_retry(attempts=2, min_wait=4)
 def post(
     video_path: Path, caption: str, *, story_url: str | None = None, **_: Any
 ) -> dict[str, str]:
@@ -43,7 +43,7 @@ def post(
         },
         timeout=120,
     )
-    create.raise_for_status()
+    check(create, "IG story container creation")
     creation_id = create.json().get("id")
     if not creation_id:
         raise RuntimeError(f"IG story container returned no id: {create.json()}")
@@ -55,7 +55,7 @@ def post(
         data={"creation_id": creation_id, "access_token": config.fb_page_access_token},
         timeout=120,
     )
-    publish.raise_for_status()
+    check(publish, "IG story publish")
     media_id = publish.json().get("id")
     if not media_id:
         raise RuntimeError(f"IG story publish returned no id: {publish.json()}")

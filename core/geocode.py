@@ -12,7 +12,8 @@ import logging
 from functools import lru_cache
 
 import requests
-from tenacity import retry, stop_after_attempt, wait_exponential
+
+from core.retrying import transient_retry
 
 log = logging.getLogger(__name__)
 
@@ -66,7 +67,7 @@ def short_label(address: dict) -> str | None:
 
 
 @lru_cache(maxsize=32)
-@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=2, min=2, max=15))
+@transient_retry(attempts=3, min_wait=2, max_wait=15)
 def reverse_geocode_details(lat: float, lon: float) -> tuple[str | None, str | None]:
     """(full address, short on-video label) for (lat, lon); Nones if unknown.
 

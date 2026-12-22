@@ -15,6 +15,7 @@ dashboard) call current() instead of caching the .env value.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -31,6 +32,15 @@ REFRESH_URL = "https://graph.threads.net/refresh_access_token"
 REFRESH_BELOW_DAYS = 30
 
 
+class TokenDeadError(RuntimeError):
+    """Meta says the token is expired/revoked: only a new one will help."""
+
+
+def fingerprint(token: str) -> str:
+    """Tells whether .env's token changed, without storing it a second time."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+
 def _stored(cfg: Any = None) -> dict[str, Any]:
     cfg = cfg or config
     path = getattr(cfg, "threads_token_file", None)
@@ -44,14 +54,31 @@ def _stored(cfg: Any = None) -> dict[str, Any]:
 
 
 def current(cfg: Any = None) -> str:
-    """The token to use right now: the refreshed one if any, else .env's."""
+    """The token to use right now: the refreshed one if any, else .env's.
+
+    The stored token stops counting once .env holds a different token than it
+    did when the file was written: that means someone pasted a new one there,
+    and the file would otherwise keep winning with a token that may be dead.
+    """
     cfg = cfg or config
-    return _stored(cfg).get("access_token") or cfg.threads_access_token
+    env_token = cfg.threads_access_token
+    data = _stored(cfg)
+    seen = data.get("env_fingerprint")
+    if env_token and seen and seen != fingerprint(env_token):
+        return env_token
+    return data.get("access_token") or env_token
+
+
+def stored_token(cfg: Any = None) -> str:
+    return _stored(cfg).get("access_token") or ""
 
 
 def days_left(now: float | None = None) -> float | None:
     """Days until the stored token expires; None if no refresh has run yet."""
-    expires_at = _stored().get("expires_at")
+    data = _stored()
+    if data.get("access_token") != current():
+        return None  # .env has a newer token; the stored expiry isn't its own
+    expires_at = data.get("expires_at")
     if not isinstance(expires_at, (int, float)):
         return None
     return (expires_at - (now if now is not None else time.time())) / 86400
@@ -63,7 +90,12 @@ def _save(token: str, expires_at: float | None) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(
         json.dumps(
-            {"access_token": token, "expires_at": expires_at, "refreshed_at": time.time()}
+            {
+                "access_token": token,
+                "expires_at": expires_at,
+                "refreshed_at": time.time(),
+                "env_fingerprint": fingerprint(config.threads_access_token or ""),
+            }
         ),
         encoding="utf-8",
     )
@@ -72,6 +104,13 @@ def _save(token: str, expires_at: float | None) -> None:
     except OSError:
         pass
     os.replace(tmp, path)
+
+
+def _is_dead(resp: requests.Response) -> bool:
+    try:
+        return resp.json()["error"]["code"] == 190
+    except (ValueError, KeyError, TypeError):
+        return False
 
 
 def refresh() -> float | None:
@@ -91,6 +130,8 @@ def refresh() -> float | None:
             timeout=30,
         )
         if not r.ok:
+            if _is_dead(r):
+                raise TokenDeadError("Meta sudah membatalkan token ini (kode 190)")
             raise RuntimeError(f"refresh refused (HTTP {r.status_code})")
         body = r.json()
         new = body.get("access_token")

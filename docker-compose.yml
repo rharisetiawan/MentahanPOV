@@ -1,3 +1,12 @@
+# Docker's json-file driver never rotates by default: a container's log grows
+# until the disk is full. Cap every service at 3 x 10 MB. Takes effect when a
+# container is recreated (`docker compose up -d`).
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   # Local Bot API Server — see README -> "Telegram bot" -> "Removing the
   # 20MB download cap". Runs alongside the bot so raw phone footage isn't
@@ -5,6 +14,7 @@ services:
   telegram-bot-api:
     image: aiogram/telegram-bot-api:latest
     restart: unless-stopped
+    logging: *default-logging
     environment:
       TELEGRAM_API_ID: ${TELEGRAM_API_ID}
       TELEGRAM_API_HASH: ${TELEGRAM_API_HASH}
@@ -22,6 +32,7 @@ services:
     # partition out of space. One build now serves both.
     image: mentahanpov-app:latest
     restart: unless-stopped
+    logging: *default-logging
     # tini as PID 1 reaps the ffmpeg/main.py children a 🛑 Stop or a
     # timeout kills, instead of leaving zombies under the bot process.
     init: true
@@ -52,6 +63,7 @@ services:
     image: mentahanpov-app:latest
     command: python dashboard.py
     restart: unless-stopped
+    logging: *default-logging
     sysctls:
       - net.ipv6.conf.all.disable_ipv6=1
     env_file:
