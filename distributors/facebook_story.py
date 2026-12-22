@@ -19,10 +19,10 @@ from pathlib import Path
 from typing import Any
 
 import requests
-from tenacity import retry, stop_after_attempt, wait_exponential
 
 from config import config
-from distributors.meta_graph import graph_url
+from core.retrying import transient_retry
+from distributors.meta_graph import check, graph_url
 
 log = logging.getLogger(__name__)
 PLATFORM = "facebook_story"
@@ -44,7 +44,7 @@ def _ok(resp: requests.Response) -> bool:
     return payload.get("success", True) is not False
 
 
-@retry(stop=stop_after_attempt(2), wait=wait_exponential(multiplier=2, min=4, max=30))
+@transient_retry(attempts=2, min_wait=4)
 def post(video_path: Path, caption: str, **_: Any) -> dict[str, str]:
     if not config.fb_page_id or not config.fb_page_access_token:
         raise RuntimeError("FB_PAGE_ID / FB_PAGE_ACCESS_TOKEN missing.")
@@ -58,7 +58,7 @@ def post(video_path: Path, caption: str, **_: Any) -> dict[str, str]:
         data={"upload_phase": "start", "access_token": token},
         timeout=60,
     )
-    start.raise_for_status()
+    check(start, "FB story start")
     started = start.json()
     video_id = started.get("video_id")
     upload_url = started.get("upload_url")
@@ -87,7 +87,7 @@ def post(video_path: Path, caption: str, **_: Any) -> dict[str, str]:
             data=fh,
             timeout=900,
         )
-    transfer.raise_for_status()
+    check(transfer, "FB story byte transfer")
     if not _ok(transfer):
         raise RuntimeError(f"FB story byte transfer failed: {transfer.text[:500]}")
 
@@ -101,7 +101,7 @@ def post(video_path: Path, caption: str, **_: Any) -> dict[str, str]:
         },
         timeout=120,
     )
-    finish.raise_for_status()
+    check(finish, "FB story finish")
     if not _ok(finish):
         raise RuntimeError(f"FB story finish phase failed: {finish.text[:500]}")
 

@@ -22,9 +22,9 @@ from pathlib import Path
 from typing import Any
 
 import requests
-from tenacity import retry, stop_after_attempt, wait_exponential
 
 from config import config
+from core.retrying import transient_retry
 from distributors.meta_graph import (
     check,
     find_recent_media,
@@ -39,7 +39,7 @@ PLATFORM = "instagram"
 
 # Creating a container is safe to repeat (an unpublished one just expires);
 # publishing is not, so it is retried separately in publish_container().
-@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=2, min=4, max=30))
+@transient_retry(attempts=3, min_wait=4)
 def _create_container(post_url: str, caption: str) -> str:
     create = requests.post(
         graph_url(f"{config.ig_user_id}/media"),

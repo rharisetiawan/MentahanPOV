@@ -98,8 +98,16 @@ or otherwise.
 
 ## Error handling philosophy
 
-- Every distributor call is wrapped in `tenacity.retry` (exponential
-  backoff, 2-3 attempts) — put it on the network call, not the whole function.
+- Every distributor call is wrapped in `core/retrying.py`'s
+  `transient_retry` (tenacity, exponential backoff, 2-3 attempts). It
+  retries only transient errors (dropped connections, timeouts, HTTP
+  5xx/429) and re-raises the original exception. Don't use a bare
+  `@retry`: without `reraise=True` tenacity swaps the real error for
+  `RetryError[<Future ...>]`, and it retries dead tokens and empty config
+  just the same.
+- For Meta (Graph/Threads) responses use `meta_graph.check()`
+  instead of `raise_for_status()`: it puts Meta's `error.message`/`code`
+  in the exception and keeps the URL (which may hold an access_token) out.
 - `step_distribute` catches `Exception` per platform. One platform failing
   must never take down the others in the same run.
 - Every failure is written to the state file with its type + message so the

@@ -24,16 +24,20 @@ Requirements:
 from __future__ import annotations
 
 import logging
-import time
 from pathlib import Path
 from typing import Any
 
 import requests
-from tenacity import retry, stop_after_attempt, wait_exponential
 
 from config import config
 from core import threads_token
-from distributors.meta_graph import check, find_recent_media, publish_container
+from core.retrying import transient_retry
+from distributors.meta_graph import (
+    check,
+    find_recent_media,
+    publish_container,
+    wait_finished,
+)
 
 log = logging.getLogger(__name__)
 PLATFORM = "threads"
@@ -50,40 +54,19 @@ def _graph(path: str) -> str:
 
 
 def _wait_finished(creation_id: str, timeout: int = 600) -> None:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            r = requests.get(
-                _graph(creation_id),
-                params={
-                    "fields": "status,error_message",
-                    "access_token": threads_token.current(),
-                },
-                timeout=30,
-            )
-            r.raise_for_status()
-        except requests.RequestException as exc:
-            # See distributors/meta_graph.py's wait_container_finished for
-            # why this can't just re-raise `exc` (URL embeds access_token).
-            http_status = getattr(exc.response, "status_code", None)
-            detail = f"HTTP {http_status}" if http_status is not None else type(exc).__name__
-            raise RuntimeError(
-                f"Threads container {creation_id} check failed ({detail})"
-            ) from None
-        payload = r.json()
-        status = payload.get("status")
-        log.info("[threads] container %s status=%s", creation_id, status)
-        if status == "FINISHED":
-            return
-        if status in {"ERROR", "EXPIRED"}:
-            raise RuntimeError(f"Threads container {creation_id} failed: {payload}")
-        time.sleep(5)
-    raise TimeoutError(f"Threads container {creation_id} not FINISHED after {timeout}s")
+    wait_finished(
+        _graph(creation_id),
+        token=threads_token.current(),
+        fields="status,error_message",
+        status_field="status",
+        what=f"Threads container {creation_id}",
+        timeout=timeout,
+    )
 
 
 # Creating a container is safe to repeat (an unpublished one just expires);
 # publishing is not, so it is retried separately in publish_container().
-@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=2, min=4, max=30))
+@transient_retry(attempts=3, min_wait=4)
 def _create_container(post_url: str, text: str) -> str:
     create = requests.post(
         _graph(f"{config.threads_user_id}/threads"),

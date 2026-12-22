@@ -359,6 +359,14 @@ class Config:
     token_warn_days: int = field(
         default_factory=lambda: int(_env("TOKEN_WARN_DAYS", "7"))
     )
+    # dashboard.py reuses one core/health.py run for this many minutes. The
+    # page auto-refreshes every 60 s and every run makes live API calls
+    # (Gemini, Meta debug_token, a Google token refresh), so a tab left open
+    # used to do that 1,440 times a day. Telegram /status and the daily
+    # report always check live. 0 = no caching.
+    dashboard_health_cache_min: int = field(
+        default_factory=lambda: int(_env("DASHBOARD_HEALTH_CACHE_MIN", "30"))
+    )
     # Hour (0-23, server local time) the daily Telegram status report goes
     # out. See telegram_bot.py's job_queue.run_daily.
     daily_status_hour: int = field(

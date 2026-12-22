@@ -19,7 +19,7 @@ import json
 import logging
 from functools import wraps
 
-from flask import Flask, Response, request
+from flask import Flask, Response, redirect, request, url_for
 
 from config import config
 from core import health, heartbeat, insights
@@ -49,13 +49,15 @@ _PAGE = """<!doctype html>
   .dot {{ width: .6rem; height: .6rem; border-radius: 50%; display: inline-block; margin-right: .5rem; }}
   h2 {{ font-size: 1.05rem; margin-top: 1.6rem; }}
   .meta {{ color: #666; font-size: .8rem; margin-top: 1.5rem; text-align: center; }}
+  .meta a {{ color: #8ab4f8; }}
 </style>
 </head>
 <body>
 <h1>MentahanPOV — Status</h1>
 {rows}
 {performance}
-<p class="meta">Auto-refresh tiap 60 detik &middot; nggak pernah nampilin isi token/kredensial asli</p>
+<p class="meta">Cek integrasi: {checked} &middot; <a href="?fresh=1">cek ulang sekarang</a><br>
+Auto-refresh tiap 60 detik &middot; nggak pernah nampilin isi token/kredensial asli</p>
 </body>
 </html>
 """
@@ -121,16 +123,26 @@ def _performance_html() -> str:
 
 @app.route("/")
 @_require_auth
-def index() -> str:
-    results = health.run_all()
+def index() -> str | Response:
+    max_age_s = config.dashboard_health_cache_min * 60
+    if request.args.get("fresh"):
+        # Redirect back to the bare URL: the page's 60-second meta refresh
+        # reloads whatever URL is showing, so staying on ?fresh=1 would force
+        # a live check every minute — exactly what the cache is there to stop.
+        health.run_all_cached(max_age_s, force=True)
+        return redirect(url_for("index"))
+    results, age_s = health.run_all_cached(max_age_s)
+    checked = "barusan" if age_s < 60 else f"{heartbeat.humanize(age_s)} lalu"
+    if max_age_s > 0:
+        checked += f" (hasil disimpan maks. {config.dashboard_health_cache_min} menit)"
     rows = "\n".join(
         f'<div class="row">'
         f'<span class="name"><span class="dot" style="background:{_STATUS_COLOR[r.status]}"></span>{r.name}</span>'
-        f'<span class="detail">{r.detail}</span>'
+        f'<span class="detail">{html.escape(r.detail)}</span>'
         f"</div>"
         for r in results
     )
-    return _PAGE.format(rows=rows, performance=_performance_html())
+    return _PAGE.format(rows=rows, performance=_performance_html(), checked=checked)
 
 
 @app.route("/healthz")

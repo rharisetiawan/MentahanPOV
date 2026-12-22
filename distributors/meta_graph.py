@@ -15,51 +15,160 @@ import time
 import requests
 
 from config import config
+from core import threads_token
+from core.retrying import APIError, is_retryable_status, is_transient
 
 log = logging.getLogger(__name__)
+
+
+# Graph error codes Meta documents as "temporary issue, wait and retry"
+# (1 = API Unknown, 2 = API Service). Rate-limit codes (4, 17, 32, 613) are
+# deliberately absent: those windows last up to an hour, so retrying seconds
+# later only burns another call against the same limit.
+_TRANSIENT_GRAPH_CODES = frozenset({1, 2})
+# "Error validating access token": expired, revoked, or the session was
+# invalidated (password change). Only a newly generated token helps.
+DEAD_TOKEN_CODE = 190
+MAX_POLL_FAILURES = 5
+
+
+class GraphAPIError(APIError):
+    """A Graph/Threads API call failed; the message carries Meta's own reason."""
 
 
 def graph_url(path: str) -> str:
     return f"https://graph.facebook.com/{config.graph_api_version}/{path}"
 
 
-def wait_container_finished(creation_id: str, *, timeout: int = 600) -> None:
-    """Poll an Instagram media container until Graph reports it FINISHED.
+def _redact(text: str) -> str:
+    # Meta doesn't echo tokens back as far as we've seen, but this text lands
+    # in state/posts.json, logs and Telegram, so make sure of it.
+    for token in (
+        getattr(config, "fb_page_access_token", ""),
+        getattr(config, "threads_access_token", ""),
+        threads_token.stored_token(config),
+    ):
+        if token and len(token) >= 8:
+            text = text.replace(token, "<redacted>")
+    return text
 
-    Shared by instagram.py (Reels) and instagram_story.py (Stories) — both
-    publish through the same create-container → poll → publish flow.
+
+def response_error(resp: requests.Response, what: str) -> GraphAPIError:
+    """Turn a failed Graph/Threads/rupload response into a readable exception.
+
+    Keeps the reason from the JSON body and drops the URL, which may hold an
+    access_token.
+    """
+    status = resp.status_code
+    transient = is_retryable_status(status)
+    detail = f"HTTP {status}"
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, dict):
+        message = str(error.get("message") or "").strip()
+        user_msg = str(error.get("error_user_msg") or "").strip()
+        if user_msg and user_msg != message:
+            message = f"{message} — {user_msg}" if message else user_msg
+        codes = [f"code {error['code']}"] if "code" in error else []
+        if error.get("error_subcode"):
+            codes.append(f"subcode {error['error_subcode']}")
+        if message:
+            detail += f" — {message}"
+        if codes:
+            detail += f" ({', '.join(codes)})"
+        if error.get("code") == DEAD_TOKEN_CODE:
+            detail = f"token sudah tidak berlaku, harus dibuat ulang. {detail}"
+        transient = (
+            transient
+            or error.get("is_transient") is True
+            or error.get("code") in _TRANSIENT_GRAPH_CODES
+        )
+    elif isinstance(body, dict) and isinstance(body.get("debug_info"), dict):
+        # rupload.facebook.com answers {"debug_info": {"retriable", "message"}}.
+        info = body["debug_info"]
+        if info.get("message"):
+            detail += f" — {info['message']}"
+        transient = transient or info.get("retriable") is True
+    elif resp.reason:
+        detail += f" {resp.reason}"
+    return GraphAPIError(
+        _redact(f"{what} failed: {detail}")[:500],
+        status_code=status,
+        transient=transient,
+    )
+
+
+def check(resp: requests.Response, what: str) -> None:
+    """raise_for_status() for Meta APIs: raises GraphAPIError instead."""
+    if not resp.ok:
+        raise response_error(resp, what)
+
+
+def poll_status(url: str, *, token: str, fields: str, what: str) -> dict:
+    """One status read of a container; raises GraphAPIError, never a URL."""
+    try:
+        r = requests.get(url, params={"fields": fields, "access_token": token}, timeout=30)
+    except requests.RequestException as exc:
+        # `exc`'s message embeds the full request URL, access_token included:
+        # never let it propagate as-is (it ends up in logs, state/posts.json
+        # and Telegram replies). `from None` also drops it from the traceback.
+        raise GraphAPIError(
+            f"{what} check failed ({type(exc).__name__})", transient=is_transient(exc)
+        ) from None
+    check(r, f"{what} check")
+    try:
+        return r.json()
+    except ValueError:
+        raise GraphAPIError(f"{what} check: reply was not JSON", transient=True) from None
+
+
+def wait_finished(
+    url: str, *, token: str, fields: str, status_field: str, what: str, timeout: int
+) -> None:
+    """Poll a container until FINISHED (Instagram and Threads alike).
+
+    A dropped connection while waiting says nothing about the container, so
+    up to MAX_POLL_FAILURES transient failures in a row are ridden out
+    instead of failing a post whose video was already accepted.
     """
     deadline = time.time() + timeout
+    failures = 0
     while time.time() < deadline:
         try:
-            r = requests.get(
-                graph_url(creation_id),
-                params={
-                    "fields": "status_code,status",
-                    "access_token": config.fb_page_access_token,
-                },
-                timeout=30,
-            )
-            r.raise_for_status()
-        except requests.RequestException as exc:
-            # `exc`'s message embeds the full request URL, access_token
-            # included — never let it propagate as-is (it ends up in logs,
-            # state/posts.json, and Telegram chat replies). `from None`
-            # also drops it from the traceback chain so log.exception()
-            # upstream can't print it either.
-            http_status = getattr(exc.response, "status_code", None)
-            detail = f"HTTP {http_status}" if http_status is not None else type(exc).__name__
-            raise RuntimeError(
-                f"IG container {creation_id} check failed ({detail})"
-            ) from None
-        status = r.json().get("status_code")
-        log.info("[instagram] container %s status=%s", creation_id, status)
+            payload = poll_status(url, token=token, fields=fields, what=what)
+        except GraphAPIError as exc:
+            failures += 1
+            if not exc.transient or failures >= MAX_POLL_FAILURES:
+                raise
+            log.warning("[poll] %s; checking again", exc)
+            time.sleep(5)
+            continue
+        failures = 0
+        status = payload.get(status_field)
+        log.info("[poll] %s status=%s", what, status)
         if status == "FINISHED":
             return
         if status in {"ERROR", "EXPIRED"}:
-            raise RuntimeError(f"IG container {creation_id} failed: {r.json()}")
+            raise RuntimeError(f"{what} failed: {payload}")
         time.sleep(5)
-    raise TimeoutError(f"IG container {creation_id} not FINISHED after {timeout}s")
+    # Not TimeoutError: that is socket.timeout, which core/retrying.py would
+    # treat as a dropped connection and start the whole wait over.
+    raise RuntimeError(f"{what} not FINISHED after {timeout}s")
+
+
+def wait_container_finished(creation_id: str, *, timeout: int = 600) -> None:
+    """Shared by instagram.py (Reels) and instagram_story.py (Stories)."""
+    wait_finished(
+        graph_url(creation_id),
+        token=config.fb_page_access_token,
+        fields="status_code,status",
+        status_field="status_code",
+        what=f"IG container {creation_id}",
+        timeout=timeout,
+    )
 
 
 def describe_http_error(exc: requests.RequestException) -> str:
@@ -79,14 +188,6 @@ def describe_http_error(exc: requests.RequestException) -> str:
         return detail
     msg = err.get("error_user_msg") or err.get("message")
     return f"{detail}: {msg}" if msg else detail
-
-
-def check(resp: requests.Response, what: str) -> None:
-    """raise_for_status(), but with describe_http_error()'s message."""
-    try:
-        resp.raise_for_status()
-    except requests.HTTPError as exc:
-        raise RuntimeError(f"{what} failed ({describe_http_error(exc)})") from None
 
 
 def container_status(status_url: str, token: str, field: str) -> str | None:

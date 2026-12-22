@@ -19,8 +19,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types as genai_types
-from tenacity import retry, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from config import config
 
@@ -181,7 +182,20 @@ def _parse_json(raw: str) -> dict:
     return json.loads(text.strip())
 
 
-@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=2, min=2, max=30))
+def _worth_retrying(exc: BaseException) -> bool:
+    """False for a 4xx the same request will always get (bad key, retired
+    model). Everything else, a malformed answer included, gets another try."""
+    if isinstance(exc, genai_errors.ClientError):
+        return exc.code in (408, 429)
+    return isinstance(exc, Exception)
+
+
+@retry(
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=2, min=2, max=30),
+    retry=retry_if_exception(_worth_retrying),
+    reraise=True,
+)
 def _upload_and_wait(client: genai.Client, video_path: Path) -> genai_types.File:
     log.info("[gemini] uploading %s to File API", video_path.name)
     file = client.files.upload(file=str(video_path))
@@ -197,7 +211,12 @@ def _upload_and_wait(client: genai.Client, video_path: Path) -> genai_types.File
 # slow hardware for no reason once the bytes are already sitting in the
 # File API. ~5+10+20+40+60s across 5 waits gives a demand spike roughly
 # 2-3 minutes to clear before giving up on this model.
-@retry(stop=stop_after_attempt(6), wait=wait_exponential(multiplier=5, min=5, max=60))
+@retry(
+    stop=stop_after_attempt(6),
+    wait=wait_exponential(multiplier=5, min=5, max=60),
+    retry=retry_if_exception(_worth_retrying),
+    reraise=True,
+)
 def _generate_and_parse(
     client: genai.Client, file: genai_types.File, prompt: str, model: str
 ) -> tuple[dict, str]:

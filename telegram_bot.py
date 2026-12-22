@@ -162,6 +162,15 @@ _PIPELINE_LOCK = asyncio.Lock()
 # cooperative scheduling makes safe without an explicit lock.
 _ACTIVE_RUN: dict[str, object] | None = None
 
+# Updates are handled one at a time, so anything that takes minutes must not
+# run inside a handler: it froze the whole bot (🛑 Stop included) until the
+# run ended, and taps made meanwhile then failed as "query is too old".
+# Videos still go one by one among themselves, through this lock.
+_VIDEO_LOCK = asyncio.Lock()
+# callback_data of post/retry taps still being worked on: a second tap on the
+# same button must not queue the same post again.
+_BUSY_TAPS: set[str] = set()
+
 
 def _config_check_notes(text: str) -> list[str]:
     """Pull out main.py's "configured but not selected" warnings, deduped."""
@@ -472,6 +481,19 @@ async def _run_pipeline(
 
 
 async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Registered with block=False, see _VIDEO_LOCK."""
+    if (
+        _VIDEO_LOCK.locked()
+        and update.message is not None
+        and update.effective_user is not None
+        and _allowed(update.effective_user.id)
+    ):
+        await update.message.reply_text("⏳ Antre — video sebelumnya masih diproses.")
+    async with _VIDEO_LOCK:
+        await _process_video(update, context)
+
+
+async def _process_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message is None or update.effective_user is None:
         return
     if not _allowed(update.effective_user.id):
@@ -716,6 +738,28 @@ async def _send_confirmation(message, video_path: Path) -> None:
     )
 
 
+async def _ack(query) -> None:
+    """Stop the button's spinner. Telegram refuses this for a tap older than
+    a few minutes (bot was restarting); the tap itself is still valid."""
+    try:
+        await query.answer()
+    except telegram_error.BadRequest as exc:
+        log.info("[bot] late button tap, not acknowledged: %s", exc)
+
+
+def _in_background(context: ContextTypes.DEFAULT_TYPE, update: Update, tap: str, coro) -> None:
+    """Run a post/retry outside the handler; crashes still reach handle_error."""
+
+    async def run() -> None:
+        try:
+            await coro
+        finally:
+            _BUSY_TAPS.discard(tap)
+
+    _BUSY_TAPS.add(tap)
+    context.application.create_task(run(), update=update)
+
+
 async def handle_confirm_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
@@ -731,7 +775,7 @@ async def handle_confirm_callback(
     if update.effective_user is None or not _allowed(update.effective_user.id):
         await query.answer("Belum diizinkan.", show_alert=True)
         return
-    await query.answer()
+    await _ack(query)
 
     action, _, rest = query.data.partition(":")
     # retry's callback_data carries a platform name too: "retry:{key}:{platform}".
@@ -799,6 +843,10 @@ async def handle_confirm_callback(
             )
         return
 
+    if action in ("post", "retry") and query.data in _BUSY_TAPS:
+        await query.message.reply_text("⏳ Udah jalan, tunggu selesai ya.")
+        return
+
     if action == "post":
         entry = pipeline_state.get(config.state_file, video_path)
         selected = _selected_platforms(entry)
@@ -812,10 +860,13 @@ async def handle_confirm_callback(
             await query.edit_message_text(_missing_video_text())
             return
 
-        # Posting now supersedes any schedule this video had.
-        await _clear_schedule(context.application, key, video_path)
-        await query.edit_message_text("▶️ Lanjut posting...")
-        await _execute_post(query.message, key, video_path, selected)
+        async def post_now() -> None:
+            # Posting now supersedes any schedule this video had.
+            await _clear_schedule(context.application, key, video_path)
+            await query.edit_message_text("▶️ Lanjut posting...")
+            await _execute_post(query.message, key, video_path, selected)
+
+        _in_background(context, update, query.data, post_now())
         return
 
     if action == "retry":
@@ -824,48 +875,54 @@ async def handle_confirm_callback(
         if not video_path.exists():
             await query.message.reply_text(_missing_video_text())
             return
-        # Remove just the tapped button (not the whole keyboard — a
-        # message can offer retries for several failed platforms at once,
-        # and the others should stay tappable) so a double-tap can't fire
-        # two concurrent retries of the same platform, which could
-        # genuinely double-post.
-        try:
-            markup = query.message.reply_markup
-            if markup:
-                rows = [
-                    [b for b in row if b.callback_data != query.data]
-                    for row in markup.inline_keyboard
-                ]
-                rows = [row for row in rows if row]
-                await query.edit_message_reply_markup(
-                    reply_markup=InlineKeyboardMarkup(rows) if rows else None
-                )
-        except Exception:  # noqa: BLE001 — cosmetic only, never blocks the retry
-            pass
-        status_msg = await query.message.reply_text(f"🔁 Retry {platform}...")
-        async with LiveStatus(status_msg, f"🔁 Retry {platform}...", stop_key=key) as status:
-            try:
-                result = await _run_pipeline(
-                    video_path,
-                    status,
-                    extra_args=(
-                        "--platforms",
-                        platform,
-                        "--skip-gdrive",
-                        "--skip-gemini",
-                        "--skip-watermark",
-                    ),
-                )
-            except Exception as exc:  # noqa: BLE001 — report, don't crash the bot
-                log.exception("[bot] retry crashed")
-                result = f"💥 Error gak terduga: {type(exc).__name__}: {exc}"
-            await status.finish(result)
-
-        entry = pipeline_state.get(config.state_file, video_path)
-        await _send_caption_recap(query.message, entry.get("caption", ""))
-        await _send_retry_keyboard(query.message, video_path, entry)
-        await _after_run()
+        _in_background(
+            context, update, query.data, _retry_platform(query, key, video_path, platform)
+        )
         return
+
+
+async def _retry_platform(query, key: str, video_path: Path, platform: str) -> None:
+    # Remove just the tapped button (not the whole keyboard — a
+    # message can offer retries for several failed platforms at once,
+    # and the others should stay tappable) so a double-tap can't fire
+    # two concurrent retries of the same platform, which could
+    # genuinely double-post.
+    try:
+        markup = query.message.reply_markup
+        if markup:
+            rows = [
+                [b for b in row if b.callback_data != query.data]
+                for row in markup.inline_keyboard
+            ]
+            rows = [row for row in rows if row]
+            await query.edit_message_reply_markup(
+                reply_markup=InlineKeyboardMarkup(rows) if rows else None
+            )
+    except Exception:  # noqa: BLE001 — cosmetic only, never blocks the retry
+        pass
+    status_msg = await query.message.reply_text(f"🔁 Retry {platform}...")
+    async with LiveStatus(status_msg, f"🔁 Retry {platform}...", stop_key=key) as status:
+        try:
+            result = await _run_pipeline(
+                video_path,
+                status,
+                extra_args=(
+                    "--platforms",
+                    platform,
+                    "--skip-gdrive",
+                    "--skip-gemini",
+                    "--skip-watermark",
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 — report, don't crash the bot
+            log.exception("[bot] retry crashed")
+            result = f"💥 Error gak terduga: {type(exc).__name__}: {exc}"
+        await status.finish(result)
+
+    entry = pipeline_state.get(config.state_file, video_path)
+    await _send_caption_recap(query.message, entry.get("caption", ""))
+    await _send_retry_keyboard(query.message, video_path, entry)
+    await _after_run()
 
 
 def _missing_video_text() -> str:
@@ -1315,7 +1372,7 @@ async def handle_schedule_callback(
     if update.effective_user is None or not _allowed(update.effective_user.id):
         await query.answer("Belum diizinkan.", show_alert=True)
         return
-    await query.answer()
+    await _ack(query)
 
     action, _, rest = query.data.partition(":")
     key, _, arg = rest.partition(":")
@@ -1663,7 +1720,7 @@ async def handle_cleanup_callback(
     if update.effective_user is None or not _allowed(update.effective_user.id):
         await query.answer("Belum diizinkan.", show_alert=True)
         return
-    await query.answer()
+    await _ack(query)
     mode = query.data.partition(":")[2]
 
     if _PIPELINE_LOCK.locked():
@@ -1728,6 +1785,16 @@ async def threads_token_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     try:
         left = await asyncio.to_thread(threads_token.refresh)
+    except threads_token.TokenDeadError as exc:
+        log.warning("[bot] Threads token is dead: %s", exc)
+        await _notify(
+            context.bot,
+            "❌ Token Threads sudah dibatalkan Meta (biasanya karena password "
+            "diganti). Posting ke Threads gagal sampai tokennya dibuat ulang; "
+            "platform lain tetap jalan. Caranya: README → Threads → "
+            "'Token mati'.",
+        )
+        return
     except Exception as exc:  # noqa: BLE001 — refresh() messages are token-free
         log.warning("[bot] Threads token refresh failed: %s", exc)
         await _notify(
@@ -1967,7 +2034,9 @@ def main() -> None:
     )
     app.add_handler(CallbackQueryHandler(handle_cleanup_callback, pattern=r"^cleanup:"))
     app.add_handler(
-        MessageHandler(filters.VIDEO | filters.Document.VIDEO, handle_video)
+        MessageHandler(
+            filters.VIDEO | filters.Document.VIDEO, handle_video, block=False
+        )
     )
     # Catches the caption text typed after "✏️ Edit caption"; falls through
     # to handle_other itself when no edit is pending for that chat.

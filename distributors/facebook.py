@@ -26,9 +26,9 @@ from pathlib import Path
 from typing import Any
 
 import requests
-from tenacity import retry, stop_after_attempt, wait_exponential
 
 from config import config
+from core.retrying import transient_retry
 from distributors.meta_graph import check, describe_http_error, graph_url
 
 log = logging.getLogger(__name__)
@@ -39,7 +39,7 @@ RUPLOAD = "https://rupload.facebook.com/video-upload"
 WAIT_TIMEOUT_S = 600
 POLL_S = 10
 
-_retry = retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=2, min=2, max=30))
+_retry = transient_retry(attempts=3, min_wait=2)
 
 
 @_retry
